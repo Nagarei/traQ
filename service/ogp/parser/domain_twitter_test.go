@@ -194,3 +194,54 @@ func TestTwitterPartialOEmbed(t *testing.T) {
 		})
 	}
 }
+
+func TestTwitterOEmbedPicMediaTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name, location string
+		wantImage      bool
+	}{
+		{"photo", "https://twitter.com/name/status/42/photo/1", true},
+		{"video", "https://twitter.com/name/status/42/video/1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse("https://x.com/name/status/42")
+			require.NoError(t, err)
+
+			p := NewParser(Config{}, nil)
+			redirectReached := false
+			stubTransport(p, func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Host {
+				case "x.com":
+					return testResponse(http.StatusOK, "<html></html>"), nil
+				case "publish.x.com":
+					return testResponse(http.StatusOK, `{"author_name":"Author","html":"<blockquote><p>Post <a href=\"https://t.co/short\">pic.twitter.com/abc123</a></p></blockquote>"}`), nil
+				case "pic.twitter.com":
+					require.Equal(t, http.MethodHead, r.Method)
+					resp := testResponse(http.StatusMovedPermanently, "")
+					resp.Header.Set("Location", tc.location)
+					return resp, nil
+				case "twitter.com":
+					redirectReached = true
+					return testResponse(http.StatusOK, ""), nil
+				default:
+					t.Fatalf("unexpected request host: %s", r.URL.Host)
+					return nil, nil
+				}
+			})
+
+			og, _, err := p.ParseMetaForURL(u)
+			require.NoError(t, err)
+			require.True(t, redirectReached)
+			if tc.wantImage {
+				require.Len(t, og.Images, 1)
+				require.Equal(t, "https://pic.twitter.com/abc123", og.Images[0].URL)
+				require.Empty(t, og.Videos)
+			} else {
+				require.Empty(t, og.Images)
+				require.Len(t, og.Videos, 1)
+				require.Equal(t, tc.location, og.Videos[0].URL)
+				require.Equal(t, "text/html", og.Videos[0].Type)
+			}
+		})
+	}
+}

@@ -9,6 +9,9 @@ import (
 	"strings"
 
 	"github.com/dyatlov/go-opengraph/opengraph"
+	"github.com/dyatlov/go-opengraph/opengraph/types/image"
+	"github.com/dyatlov/go-opengraph/opengraph/types/video"
+	"go.uber.org/zap"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
 
@@ -18,6 +21,7 @@ import (
 var errTwitterPostNotFound = errors.New("post not found on X")
 
 var twitterStatusPath = regexp.MustCompile("(?i)^/([a-z0-9_]{1,15}|i/web)/status(?:es)?/([0-9]+)(?:/|$)")
+var twitterMediaPath = regexp.MustCompile(`(?i)/status(?:es)?/[0-9]+/(video|photo)/[0-9]+/?$`)
 
 func isTwitterHost(host string) bool {
 	switch host {
@@ -149,8 +153,101 @@ func (p *Parser) fetchTwitterOEmbed(statusURL string) (*opengraph.OpenGraph, err
 		Description: text,
 		URL:         statusURL,
 	}
+	if picURL := twitterPostPicURL(data.HTML); picURL != "" {
+		mediaURL, err := p.resolveTwitterPicURL(picURL)
+		if err != nil {
+			p.logger.Warn("failed to resolve X pic URL", zap.String("url", picURL), zap.Error(err))
+		}
+
+		mediaPath := []string(nil)
+		if mediaURL != nil {
+			mediaPath = twitterMediaPath.FindStringSubmatch(mediaURL.Path)
+		}
+		if len(mediaPath) > 1 && strings.EqualFold(mediaPath[1], "video") {
+			og.Videos = []*video.Video{{
+				URL:       mediaURL.String(),
+				SecureURL: mediaURL.String(),
+				Type:      "text/html",
+			}}
+		} else {
+			og.Images = []*image.Image{{URL: picURL}}
+		}
+	}
 
 	return og, nil
+}
+
+func (p *Parser) resolveTwitterPicURL(picURL string) (*url.URL, error) {
+	req, err := http.NewRequest(http.MethodHead, picURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	client := *p.client
+	var redirectURL *url.URL
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if req.URL.Scheme != "https" || (req.URL.Port() != "" && req.URL.Port() != "443") ||
+			req.URL.User != nil || !isTwitterHost(normalizeHostname(req.URL.Hostname())) {
+			return http.ErrUseLastResponse
+		}
+		redirectURL = new(url.URL)
+		*redirectURL = *req.URL
+		return nil
+	}
+
+	resp, err := client.Do(req)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, errors.New("pic URL did not resolve successfully")
+	}
+	if redirectURL != nil {
+		return redirectURL, nil
+	}
+	if resp.Request == nil {
+		return nil, errors.New("pic URL response has no request URL")
+	}
+
+	return resp.Request.URL, nil
+}
+
+func twitterPostPicURL(embed string) string {
+	z := html.NewTokenizer(strings.NewReader(embed))
+	inAnchor := false
+	var anchorText strings.Builder
+
+	for {
+		switch z.Next() {
+		case html.ErrorToken:
+			return ""
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, _ := z.TagName()
+			if atom.Lookup(name) == atom.A {
+				inAnchor = true
+				anchorText.Reset()
+			}
+		case html.TextToken:
+			if inAnchor {
+				anchorText.Write(z.Text())
+			}
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			if atom.Lookup(name) == atom.A {
+				linkText := strings.TrimSpace(anchorText.String())
+				if strings.HasPrefix(linkText, "pic.twitter.com/") || strings.HasPrefix(linkText, "pic.x.com/") {
+					return "https://" + linkText
+				}
+				inAnchor = false
+			}
+		}
+	}
 }
 
 func twitterPostText(embed string) string {
