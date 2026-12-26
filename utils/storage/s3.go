@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 
@@ -116,6 +116,33 @@ func (fs *S3FileStorage) OpenFileByKey(key string, fileType model.FileType) (rea
 
 // SaveByKey srcの内容をkeyで指定されたファイルに書き込みます
 func (fs *S3FileStorage) SaveByKey(src io.Reader, key, name, contentType string, fileType model.FileType) (err error) {
+	var contentLength *int64
+
+	switch r := src.(type) {
+	case io.ReadSeeker:
+		cur, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		end, err := r.Seek(0, io.SeekEnd)
+		if err != nil {
+			return err
+		}
+		if _, err := r.Seek(cur, io.SeekStart); err != nil {
+			return err
+		}
+		size := end - cur
+		contentLength = aws.Int64(size)
+		src = r
+	default:
+		b, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		contentLength = aws.Int64(int64(len(b)))
+		src = bytes.NewReader(b)
+	}
+
 	if fs.cacheable(fileType) {
 		cacheName := fs.getCacheFilePath(key)
 
@@ -130,17 +157,17 @@ func (fs *S3FileStorage) SaveByKey(src io.Reader, key, name, contentType string,
 			src = io.TeeReader(src, file)
 		}
 	}
-	input := &transfermanager.UploadObjectInput{
+	input := &s3.PutObjectInput{
 		Bucket:             aws.String(fs.bucket),
 		Key:                aws.String(key),
 		Body:               src,
 		ContentType:        aws.String(contentType),
+		ContentLength:      contentLength,
 		ContentDisposition: aws.String(fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(name))),
 	}
-
-	tmClient := transfermanager.New(fs.client)
-
-	_, err = tmClient.UploadObject(context.Background(), input)
+	// api error NotImplemented: AWS chunked encoding not supported. 対策
+	// UploadObject ではなくPutObject を使う
+	_, err = fs.client.PutObject(context.Background(), input)
 	return
 }
 
