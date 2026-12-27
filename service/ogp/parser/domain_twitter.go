@@ -9,8 +9,6 @@ import (
 	"strings"
 
 	"github.com/dyatlov/go-opengraph/opengraph"
-	"github.com/dyatlov/go-opengraph/opengraph/types/image"
-	"github.com/dyatlov/go-opengraph/opengraph/types/video"
 	"go.uber.org/zap"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -21,7 +19,6 @@ import (
 var errTwitterPostNotFound = errors.New("post not found on X")
 
 var twitterStatusPath = regexp.MustCompile("(?i)^/([a-z0-9_]{1,15}|i/web)/status(?:es)?/([0-9]+)(?:/|$)")
-var twitterMediaPath = regexp.MustCompile(`(?i)/status(?:es)?/[0-9]+/(video|photo)/[0-9]+/?$`)
 
 func isTwitterHost(host string) bool {
 	switch host {
@@ -154,23 +151,20 @@ func (p *Parser) fetchTwitterOEmbed(statusURL string) (*opengraph.OpenGraph, err
 		URL:         statusURL,
 	}
 	if picURL := twitterPostPicURL(data.HTML); picURL != "" {
+		pageURL := statusURL
 		mediaURL, err := p.resolveTwitterPicURL(picURL)
 		if err != nil {
 			p.logger.Warn("failed to resolve X pic URL", zap.String("url", picURL), zap.Error(err))
+		} else {
+			pageURL = mediaURL.String()
 		}
 
-		mediaPath := []string(nil)
-		if mediaURL != nil {
-			mediaPath = twitterMediaPath.FindStringSubmatch(mediaURL.Path)
-		}
-		if len(mediaPath) > 1 && strings.EqualFold(mediaPath[1], "video") {
-			og.Videos = []*video.Video{{
-				URL:       mediaURL.String(),
-				SecureURL: mediaURL.String(),
-				Type:      "text/html",
-			}}
+		images, videos, mediaErr := p.fetchTwitterTweetMedia(statusURL, pageURL)
+		if mediaErr == nil {
+			og.Images = images
+			og.Videos = videos
 		} else {
-			og.Images = []*image.Image{{URL: picURL}}
+			p.logger.Warn("failed to fetch X post media", zap.String("url", statusURL), zap.Error(mediaErr))
 		}
 	}
 
