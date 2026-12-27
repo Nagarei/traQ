@@ -195,53 +195,100 @@ func TestTwitterPartialOEmbed(t *testing.T) {
 	}
 }
 
-func TestTwitterOEmbedPicMediaTypes(t *testing.T) {
-	for _, tc := range []struct {
-		name, location string
-		wantImage      bool
-	}{
-		{"photo", "https://twitter.com/name/status/42/photo/1", true},
-		{"video", "https://twitter.com/name/status/42/video/1", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			u, err := url.Parse("https://x.com/name/status/42")
-			require.NoError(t, err)
+func TestTwitterOEmbedResolvesTweetMediaURLs(t *testing.T) {
+	u, err := url.Parse("https://x.com/name/status/42")
+	require.NoError(t, err)
 
-			p := NewParser(Config{}, nil)
-			redirectReached := false
-			stubTransport(p, func(r *http.Request) (*http.Response, error) {
-				switch r.URL.Host {
-				case "x.com":
-					return testResponse(http.StatusOK, "<html></html>"), nil
-				case "publish.x.com":
-					return testResponse(http.StatusOK, `{"author_name":"Author","html":"<blockquote><p>Post <a href=\"https://t.co/short\">pic.twitter.com/abc123</a></p></blockquote>"}`), nil
-				case "pic.twitter.com":
-					require.Equal(t, http.MethodHead, r.Method)
-					resp := testResponse(http.StatusMovedPermanently, "")
-					resp.Header.Set("Location", tc.location)
-					return resp, nil
-				case "twitter.com":
-					redirectReached = true
-					return testResponse(http.StatusOK, ""), nil
-				default:
-					t.Fatalf("unexpected request host: %s", r.URL.Host)
-					return nil, nil
-				}
-			})
+	const bearerToken = "test-twitter-media-bearer"
+	const guestToken = "test-twitter-media-guest"
+	const queryID = "test-twitter-detail-query"
+	const photoURL = "https://pbs.twimg.com/media/photo-id?format=jpg&name=large"
+	const videoURL = "https://video.twimg.com/ext_tw_video/42/vid/1280x720/video.mp4"
 
-			og, _, err := p.ParseMetaForURL(u)
-			require.NoError(t, err)
-			require.True(t, redirectReached)
-			if tc.wantImage {
-				require.Len(t, og.Images, 1)
-				require.Equal(t, "https://pic.twitter.com/abc123", og.Images[0].URL)
-				require.Empty(t, og.Videos)
-			} else {
-				require.Empty(t, og.Images)
-				require.Len(t, og.Videos, 1)
-				require.Equal(t, tc.location, og.Videos[0].URL)
-				require.Equal(t, "text/html", og.Videos[0].Type)
-			}
-		})
+	page := `<script>const auth={"Authorization":"Bearer ` + bearerToken + `"};</script>` +
+		`<script src="https://abs.twimg.com/x-web/x-web/assets/test-twitter-media.js"></script>`
+	bundle := "params: {id: `" + queryID + "`, metadata: {}, name: `TweetDetail`, operationKind: `query`}"
+	graphQLResponse := `{"data":{"tweet_result_by_rest_id":{"result":{"legacy":{"extended_entities":{"media":[` +
+		`{"type":"photo","media_url_https":"` + photoURL + `","original_info":{"width":1920,"height":1080}},` +
+		`{"type":"video","media_url_https":"https://pbs.twimg.com/media/video-thumb.jpg","video_info":{"variants":[` +
+		`{"bitrate":256000,"content_type":"video/mp4","url":"` + videoURL + `"},` +
+		`{"content_type":"application/x-mpegURL","url":"https://video.twimg.com/ext_tw_video/42/master.m3u8"}]}}]}}}}}}`
+
+	p := NewParser(Config{}, nil)
+	stubTransport(p, func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "x.com":
+			return testResponse(http.StatusOK, "<html></html>"), nil
+		case r.URL.Host == "publish.x.com":
+			return testResponse(http.StatusOK, `{"author_name":"Author","html":"<p>Post <a href=\"https://t.co/short\">pic.twitter.com/abc123</a></p>"}`), nil
+		case r.URL.Host == "pic.twitter.com":
+			require.Equal(t, http.MethodHead, r.Method)
+			resp := testResponse(http.StatusMovedPermanently, "")
+			resp.Header.Set("Location", "https://twitter.com/name/status/42/photo/1")
+			return resp, nil
+		case r.URL.Host == "twitter.com" && r.Method == http.MethodHead:
+			return testResponse(http.StatusOK, ""), nil
+		case r.URL.Host == "twitter.com":
+			require.Equal(t, http.MethodGet, r.Method)
+			return testResponse(http.StatusOK, page), nil
+		case r.URL.Host == "abs.twimg.com":
+			require.Equal(t, "/x-web/x-web/assets/test-twitter-media.js", r.URL.Path)
+			return testResponse(http.StatusOK, bundle), nil
+		case r.URL.Host == "api.x.com" && r.URL.Path == "/1.1/guest/activate.json":
+			require.Equal(t, http.MethodPost, r.Method)
+			require.Equal(t, "Bearer "+bearerToken, r.Header.Get("Authorization"))
+			return testResponse(http.StatusOK, `{"guest_token":"`+guestToken+`"}`), nil
+		case r.URL.Host == "api.x.com" && r.URL.Path == "/graphql/"+queryID+"/TweetDetail":
+			require.Equal(t, http.MethodGet, r.Method)
+			require.Equal(t, "Bearer "+bearerToken, r.Header.Get("Authorization"))
+			require.Equal(t, guestToken, r.Header.Get("x-guest-token"))
+			require.Contains(t, r.URL.Query().Get("variables"), `"tweetId":"42"`)
+			require.Contains(t, r.URL.Query().Get("variables"), `"withFocalTweet":true`)
+			require.Contains(t, r.URL.Query().Get("variables"), `"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider":false`)
+			require.Empty(t, r.URL.Query().Get("features"))
+			return testResponse(http.StatusOK, graphQLResponse), nil
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL)
+			return nil, nil
+		}
+	})
+
+	og, _, err := p.ParseMetaForURL(u)
+	require.NoError(t, err)
+	require.Len(t, og.Images, 1)
+	require.Equal(t, photoURL, og.Images[0].URL)
+	require.Equal(t, uint64(1920), og.Images[0].Width)
+	require.Equal(t, uint64(1080), og.Images[0].Height)
+	require.Len(t, og.Videos, 1)
+	require.Equal(t, videoURL, og.Videos[0].URL)
+	require.Equal(t, "video/mp4", og.Videos[0].Type)
+}
+
+func TestTwitterMediaFromGraphQLUsesCompleteDuplicate(t *testing.T) {
+	const thumbnailURL = "https://pbs.twimg.com/media/video-thumb.jpg"
+	const videoURL = "https://video.twimg.com/video.mp4"
+
+	response := []any{
+		map[string]any{
+			"type":            "video",
+			"media_url_https": thumbnailURL,
+		},
+		map[string]any{
+			"type":            "video",
+			"media_url_https": thumbnailURL,
+			"video_info": map[string]any{
+				"variants": []any{
+					map[string]any{
+						"content_type": "video/mp4",
+						"url":          videoURL,
+					},
+				},
+			},
+		},
 	}
+
+	images, videos := twitterMediaFromGraphQL(response)
+	require.Empty(t, images)
+	require.Len(t, videos, 1)
+	require.Equal(t, videoURL, videos[0].URL)
 }
